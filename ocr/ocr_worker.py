@@ -6,20 +6,21 @@ import re
 import fitz
 import tempfile
 from importlib import metadata
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImageReader
 
 from ocr.ocr_utils import get_page_image, TextToBBoxMapper, BBoxMerger, ImageStitcher
+from ocr.paddle_options import DEFAULT_MODEL, resolve_model, build_optional_payload
 
 # v2 API constants
 _V2_JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-_V2_DEFAULT_MODEL = "PaddleOCR-VL-1.6"
+_V2_DEFAULT_MODEL = DEFAULT_MODEL
 
 # All supported remote models
 V2_MODELS = [
+    "PaddleOCR-VL-1.8",
     "PaddleOCR-VL-1.6",
-    "PaddleOCR-VL-1.5",
     "PP-OCRv5",
     "PP-StructureV3",
 ]
@@ -122,7 +123,8 @@ class OCRWorker(QThread):
         self.mode = mode  # 'single' or 'batch'
         self.page_list = page_list  # list of page numbers (int)
         self.project_config = project_config
-        self.global_config = global_config
+        self.global_config = dict(global_config)
+        self.global_config["ocr_api_model"] = resolve_model(global_config.get("ocr_api_model"))
         self.engine = canonical_engine_id(engine)
         self.pdf_path = project_config.get('pdf_path')
         self._is_running = True
@@ -218,6 +220,8 @@ class OCRWorker(QThread):
                         return False, page_num, "cancelled"
                     try:
                         result = self._run_engine(img_bytes, token, model, page_num)
+                        if not self._is_running:
+                            return False, page_num, "cancelled"
                         json_path = get_result_path(save_dir, real_page_num, self.engine, self.global_config)
                         payload = {
                             "__engine": self.engine,
@@ -244,22 +248,25 @@ class OCRWorker(QThread):
                 return False, page_num, str(last_exc)
 
             # PyMuPDF documents are not thread-safe, so page extraction stays on
-            # this QThread. Keep only one concurrency-sized image batch in memory.
+            # this QThread. Refill each free slot without waiting for slow peers.
             effective_workers = max(1, min(concurrent, total))
             self._executor = ThreadPoolExecutor(max_workers=effective_workers)
 
+            futures = {}
+            pages = iter(self.page_list)
+            exhausted = False
+            submitted_count = 0
             try:
-                for batch_start in range(0, total, effective_workers):
-                    if not self._is_running:
-                        break
-                    futures = {}
-                    for page_num in self.page_list[
-                        batch_start:batch_start + effective_workers
-                    ]:
-                        if not self._is_running:
+                while self._is_running and (futures or not exhausted):
+                    while self._is_running and not exhausted and len(futures) < effective_workers:
+                        try:
+                            page_num = next(pages)
+                        except StopIteration:
+                            exhausted = True
                             break
+                        submitted_count += 1
                         self.progress.emit(
-                            f"Preparing page {page_num} ({done_count + len(futures) + 1}/{total})..."
+                            f"Preparing page {page_num} ({submitted_count}/{total})..."
                         )
                         real_page_num = page_num + self.project_config.get("page_offset", 0)
                         img_bytes = get_page_image(
@@ -278,11 +285,19 @@ class OCRWorker(QThread):
                         prepared_count += 1
                         future = self._executor.submit(process_page, page_num, img_bytes)
                         futures[future] = page_num
+                        del img_bytes
 
-                    for future in as_completed(futures):
+                    if not self._is_running:
+                        break
+                    if not futures:
+                        continue
+                    completed, _pending = wait(
+                        futures, timeout=0.2, return_when=FIRST_COMPLETED
+                    )
+                    for future in completed:
                         if not self._is_running:
                             break
-                        pn = futures[future]
+                        pn = futures.pop(future)
                         try:
                             ok, page_num, err = future.result()
                         except Exception as exc:
@@ -309,7 +324,7 @@ class OCRWorker(QThread):
                                         doc.close()
                                     return
             finally:
-                self._executor.shutdown(wait=False)
+                self._executor.shutdown(wait=False, cancel_futures=True)
                 self._executor = None
 
             if self._is_running and prepared_count == 0:
@@ -392,15 +407,9 @@ class OCRWorker(QThread):
     def _run_v2_remote(self, img_bytes: bytes, token: str, model: str, page_num) -> dict:
         """Submit image to PaddleOCR v2 async job API and wait for result."""
         headers = {"Authorization": f"bearer {token}"}
-        optional_payload = {
-            "useDocOrientationClassify": False,
-            "useDocUnwarping": False,
-            "useChartRecognition": False,
-        }
+        model = resolve_model(model)
         paddle_config = self.global_config.get("ocr_engines", {}).get(PADDLE_ENGINE_ID, {})
-        for key in ["useDocOrientationClassify", "useDocUnwarping", "useChartRecognition"]:
-            if key in paddle_config:
-                optional_payload[key] = bool(paddle_config[key])
+        optional_payload = build_optional_payload(paddle_config, model)
         data = {
             "model": model,
             "optionalPayload": json.dumps(optional_payload),
@@ -464,8 +473,6 @@ class OCRWorker(QThread):
     # ------------------------------------------------------------------
     def stop(self):
         self._is_running = False
-        if self._executor:
-            self._executor.shutdown(wait=False)
 
 
 class ImageExportWorker(QThread):

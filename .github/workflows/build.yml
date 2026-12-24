@@ -2,19 +2,23 @@ name: Build and Release
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
     tags:
-      - 'v*'
-      - '[0-9]*'   # matches your existing tag style: 0.1, 0.2, 0.3 ...
+      - "v*"
+      - "[0-9]*"
   pull_request:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  build-core:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -23,12 +27,13 @@ jobs:
         include:
           - name: Windows-x64
             os: windows-latest
+            ext: zip
           - name: Linux-x64
             os: ubuntu-latest
-          - name: macOS-Intel
-            os: macos-15-intel
+            ext: tar.gz
           - name: macOS-ARM
             os: macos-15
+            ext: zip
 
     defaults:
       run:
@@ -41,7 +46,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -92,20 +97,59 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: OcrProofreadingTool-${{ matrix.name }}
-          path: |
-            OcrProofreadingTool-${{ matrix.name }}.zip
-            OcrProofreadingTool-${{ matrix.name }}.tar.gz
+          path: OcrProofreadingTool-${{ matrix.name }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  build-intel:
+    name: Build (macOS-Intel)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller PyQt6 PyMuPDF requests pykakasi "chrome-lens-py==3.4.5" "protobuf>=6.33.4,<7"
+          python -c "from chrome_lens_py import LensAPI; print('Chrome Lens dependency import passed')"
+      - name: Build with PyInstaller
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pyinstaller --noconfirm --onedir --windowed \
+            --name "OcrProofreadingTool" \
+            --additional-hooks-dir "packaging_hooks" \
+            --collect-data "pykakasi" \
+            "ocr_proofreading.py"
+      - name: Package (macOS)
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/OcrProofreadingTool.app OcrProofreadingTool-macOS-Intel.zip
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OcrProofreadingTool-macOS-Intel
+          path: OcrProofreadingTool-macOS-Intel.zip
           if-no-files-found: error
 
   release:
     name: Create GitHub Draft Release
-    needs: build
-    if: github.event_name != 'pull_request'
+    needs: [build-core, build-intel]
+    if: github.event_name != 'pull_request' && !cancelled() && needs.build-core.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
+          pattern: OcrProofreadingTool-*
           path: release-files
           merge-multiple: true
 

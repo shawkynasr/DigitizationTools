@@ -511,13 +511,26 @@ jobs:
 
           file "$BINARY"
 
-          if [[ "$TARGET_ARCH" == "arm64" ]]; then
-            lipo -verify_arch arm64 "$BINARY"
-          else
-            lipo -verify_arch x86_64 "$BINARY"
+          case "$TARGET_ARCH" in
+            arm64) EXPECTED_ARCH="arm64" ;;
+            x64|x86_64) EXPECTED_ARCH="x86_64" ;;
+            *)
+              echo "::error::Unsupported architecture: $TARGET_ARCH"
+              exit 1
+              ;;
+          esac
+
+          ACTUAL_ARCH="$(lipo "$BINARY" -archs)"
+          echo "Expected architecture: $EXPECTED_ARCH"
+          echo "Detected architecture: $ACTUAL_ARCH"
+
+          if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
+            echo "::error::Architecture mismatch"
+            exit 1
           fi
 
           plutil -lint "$APP/Contents/Info.plist"
+          echo "macOS app bundle verification passed."
 
       - name: Ad-hoc sign macOS app
         if: runner.os == 'macOS'

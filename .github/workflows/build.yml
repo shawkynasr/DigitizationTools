@@ -1,3 +1,4 @@
+
 name: Build and Release
 
 on:
@@ -6,161 +7,814 @@ on:
     tags:
       - "v*"
       - "[0-9]*"
+
   pull_request:
     branches: ["main", "master"]
+
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a draft GitHub release"
+        type: boolean
+        required: true
+        default: true
+
+      version:
+        description: "Optional release tag (e.g. v1.2.0)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: write
+env:
+  APP_NAME: OcrProofreadingTool
+  PYTHON_VERSION: "3.11"
 
 jobs:
-  build-core:
+
+  # ============================================================
+  # 1. CHECK RELEASE SETTINGS
+  # ============================================================
+
+  check-release:
+    name: Check release settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    outputs:
+      matrix: ${{ steps.settings.outputs.matrix }}
+      create_release: ${{ steps.settings.outputs.create_release }}
+      release_tag: ${{ steps.settings.outputs.release_tag }}
+      release_name: ${{ steps.settings.outputs.release_name }}
+      commit: ${{ steps.settings.outputs.commit }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate required project files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f ocr_proofreading.py || {
+            echo "::error::Missing ocr_proofreading.py"
+            exit 1
+          }
+
+          test -d packaging_hooks || {
+            echo "::error::Missing packaging_hooks directory"
+            exit 1
+          }
+
+          echo "Required project files verified."
+
+      - name: Resolve release settings and build matrix
+        id: settings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          MANUAL_RELEASE: ${{ inputs.create_release }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          def run(*args):
+              return subprocess.check_output(
+                  args, text=True
+              ).strip()
+
+          def fail(message):
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+          event = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          custom = os.environ.get("INPUT_VERSION", "").strip()
+
+          commit = run("git", "rev-parse", "HEAD")
+
+          create_release = event != "pull_request"
+
+          if event == "workflow_dispatch":
+              create_release = (
+                  os.environ.get("MANUAL_RELEASE") == "true"
+              )
+
+          tag = ""
+          release_name = ""
+
+          if create_release:
+              if ref_type == "tag":
+                  tag = ref_name
+                  release_name = tag
+
+                  if custom and custom != tag:
+                      fail(
+                          "Custom version conflicts "
+                          "with the selected Git tag."
+                      )
+
+              elif custom:
+                  tag = custom
+                  release_name = custom
+
+              else:
+                  number = os.environ["GITHUB_RUN_NUMBER"]
+                  tag = f"build-{number}"
+                  release_name = f"Build {number}"
+
+              if not re.fullmatch(
+                  r"[A-Za-z0-9][A-Za-z0-9._+-]*", tag
+              ):
+                  fail(f"Invalid release tag: {tag}")
+
+              subprocess.run(
+                  ["git", "check-ref-format", f"refs/tags/{tag}"],
+                  check=True
+              )
+
+              tags = run("git", "tag", "-l").splitlines()
+
+              if tag in tags:
+                  tagged_commit = run(
+                      "git", "rev-parse",
+                      f"refs/tags/{tag}^{{commit}}"
+                  )
+
+                  if tagged_commit != commit:
+                      fail(
+                          f"Tag {tag} points to "
+                          "a different commit."
+                      )
+
+              pages = json.loads(run(
+                  "gh", "api",
+                  "--paginate", "--slurp",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/releases"
+              ))
+
+              for page in pages:
+                  for release in page:
+                      if release.get("tag_name") != tag:
+                          continue
+
+                      if not release.get("draft"):
+                          fail(
+                              f"Release {tag} "
+                              "is already published."
+                          )
+
+                      if tag not in tags:
+                          if release.get("target_commitish") != commit:
+                              fail(
+                                  "Existing draft has a "
+                                  "different or unverifiable commit."
+                              )
+
+          matrix = [
+              {
+                  "name": "Windows-x64",
+                  "os": "windows-latest",
+                  "arch": "x64",
+                  "ext": "zip",
+              },
+              {
+                  "name": "Linux-x64",
+                  "os": "ubuntu-22.04",
+                  "arch": "x64",
+                  "ext": "tar.gz",
+              },
+              {
+                  "name": "macOS-ARM",
+                  "os": "macos-15",
+                  "arch": "arm64",
+                  "ext": "zip",
+              },
+          ]
+
+          # Preserve existing PR policy:
+          # Intel builds are skipped for pull requests.
+          if event != "pull_request":
+              matrix.append({
+                  "name": "macOS-Intel",
+                  "os": "macos-15-intel",
+                  "arch": "x64",
+                  "ext": "zip",
+              })
+
+          outputs = {
+              "matrix": json.dumps(
+                  {"include": matrix},
+                  separators=(",", ":")
+              ),
+              "create_release": str(create_release).lower(),
+              "release_tag": tag,
+              "release_name": release_name,
+              "commit": commit,
+          }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in outputs.items():
+                  f.write(f"{key}={value}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Release settings\n\n")
+              f.write("| Setting | Value |\n")
+              f.write("|---|---|\n")
+              f.write(f"| Event | {event} |\n")
+              f.write(f"| Create release | {create_release} |\n")
+              f.write(f"| Release tag | {tag or 'N/A'} |\n")
+              f.write(f"| Commit | {commit} |\n")
+              f.write(f"| Platforms | {len(matrix)} |\n")
+              f.write("\n### Build platforms\n\n")
+
+              for item in matrix:
+                  f.write(f"- {item['name']}\n")
+
+          print(json.dumps(outputs, indent=2))
+          PY
+
+  # ============================================================
+  # 2. CROSS-PLATFORM BUILD MATRIX
+  # ============================================================
+
+  build-platforms:
     name: Build (${{ matrix.name }})
+    needs: check-release
+
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Windows-x64
-            os: windows-latest
-            ext: zip
-          - name: Linux-x64
-            os: ubuntu-latest
-            ext: tar.gz
-          - name: macOS-ARM
-            os: macos-15
-            ext: zip
+      matrix: ${{ fromJSON(needs.check-release.outputs.matrix) }}
 
     defaults:
       run:
         shell: bash
 
+    env:
+      BUILD_PLATFORM: ${{ matrix.name }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      ASSET_NAME: OcrProofreadingTool-${{ matrix.name }}.${{ matrix.ext }}
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUNBUFFERED: "1"
+
     steps:
-      - name: Checkout Code
+      - name: Checkout validated commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-release.outputs.commit }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.arch }}
+
+      - name: Verify Python architecture
+        run: |
+          set -euo pipefail
+
+          python --version
+
+          python - <<'PY'
+          import os
+          import platform
+          import struct
+
+          machine = platform.machine().lower()
+          expected = os.environ["TARGET_ARCH"]
+          bits = struct.calcsize("P") * 8
+
+          aliases = {
+              "x64": {"amd64", "x86_64"},
+              "arm64": {"arm64", "aarch64"},
+          }
+
+          print(f"Platform: {platform.platform()}")
+          print(f"Architecture: {machine}")
+          print(f"Python bitness: {bits}")
+
+          if bits != 64 or machine not in aliases[expected]:
+              raise SystemExit("Unexpected Python architecture")
+          PY
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libegl1 libgl1 libglib2.0-0 libdbus-1-3 libfontconfig1 \
-            libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
-            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
-            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-xfixes0
+          set -euo pipefail
 
-      - name: Install dependencies
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            libegl1 \
+            libgl1 \
+            libglib2.0-0 \
+            libdbus-1-3 \
+            libfontconfig1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxcb-xfixes0
+
+      - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install pyinstaller PyQt6 PyMuPDF requests pykakasi "chrome-lens-py==3.4.5" "protobuf>=6.33.4,<7"
-          python -c "from chrome_lens_py import LensAPI; print('Chrome Lens dependency import passed')"
+          set -euo pipefail
+
+          python -m pip install --upgrade pip wheel setuptools
+
+          python -m pip install \
+            pyinstaller \
+            PyQt6 \
+            PyMuPDF \
+            requests \
+            pykakasi \
+            "chrome-lens-py==3.4.5" \
+            "protobuf>=6.33.4,<7"
+
+          python -m pip check
+          python -m PyInstaller --version
+
+      - name: Verify dependency imports
+        run: |
+          python - <<'PY'
+          from PyQt6 import QtCore, QtWidgets
+          from chrome_lens_py import LensAPI
+          import pymupdf
+          import requests
+          import pykakasi
+          import google.protobuf
+
+          print("PyQt6 import passed")
+          print("Qt version:", QtCore.QT_VERSION_STR)
+          print("PyMuPDF import passed")
+          print("Requests import passed")
+          print("Pykakasi import passed")
+          print("Chrome Lens import passed")
+          print("Protobuf:", google.protobuf.__version__)
+          PY
+
+      - name: Validate Python source
+        run: |
+          python -m compileall -q \
+            ocr_proofreading.py \
+            packaging_hooks
+
+      - name: Qt offscreen smoke test
+        run: |
+          python - <<'PY'
+          from PyQt6.QtWidgets import QApplication, QWidget
+
+          app = QApplication([])
+          widget = QWidget()
+          widget.setWindowTitle("CI smoke test")
+          widget.resize(320, 200)
+          widget.show()
+          app.processEvents()
+          widget.close()
+
+          print("Qt offscreen smoke test passed")
+          PY
 
       - name: Build with PyInstaller
-        env:
-          QT_QPA_PLATFORM: offscreen
         run: |
-          pyinstaller --noconfirm --onedir --windowed \
-            --name "OcrProofreadingTool" \
+          set -euo pipefail
+
+          python -m PyInstaller \
+            --noconfirm \
+            --clean \
+            --onedir \
+            --windowed \
+            --name "$APP_NAME" \
             --additional-hooks-dir "packaging_hooks" \
             --collect-data "pykakasi" \
             "ocr_proofreading.py"
 
-      - name: List dist directory
+      - name: List build output
         run: ls -la dist
 
-      - name: Package (Windows)
+      # --------------------------------------------------------
+      # WINDOWS
+      # --------------------------------------------------------
+
+      - name: Verify Windows build
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path dist\OcrProofreadingTool -DestinationPath OcrProofreadingTool-${{ matrix.name }}.zip
+          $ErrorActionPreference = "Stop"
 
-      - name: Package (Linux)
+          $exe = "dist\$env:APP_NAME\$env:APP_NAME.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "Windows executable not found"
+          }
+
+          if (!(Test-Path "dist\$env:APP_NAME\_internal")) {
+            throw "PyInstaller internal directory not found"
+          }
+
+          Get-Item $exe
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          New-Item -ItemType Directory `
+            -Force -Path release-files | Out-Null
+
+          Compress-Archive `
+            -Path "dist\$env:APP_NAME" `
+            -DestinationPath "release-files\$env:ASSET_NAME" `
+            -Force
+
+      # --------------------------------------------------------
+      # LINUX
+      # --------------------------------------------------------
+
+      - name: Verify Linux build
         if: runner.os == 'Linux'
         run: |
-          tar -czf OcrProofreadingTool-${{ matrix.name }}.tar.gz -C dist OcrProofreadingTool
+          set -euo pipefail
 
-      - name: Package (macOS)
+          BINARY="dist/$APP_NAME/$APP_NAME"
+
+          test -x "$BINARY"
+
+          file "$BINARY"
+
+          file "$BINARY" | grep -q "x86-64"
+
+          ldd "$BINARY"
+
+          if ldd "$BINARY" | grep -q "not found"; then
+            echo "::error::Missing Linux executable dependency."
+            exit 1
+          fi
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-files
+
+          tar -czf "release-files/$ASSET_NAME" \
+            -C dist "$APP_NAME"
+
+          tar -tzf "release-files/$ASSET_NAME" > /dev/null
+
+      # --------------------------------------------------------
+      # macOS — ARM64 & INTEL
+      # --------------------------------------------------------
+
+      - name: Verify macOS app bundle
         if: runner.os == 'macOS'
         run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/OcrProofreadingTool.app OcrProofreadingTool-${{ matrix.name }}.zip
+          set -euo pipefail
 
-      - name: Upload Artifact
+          APP="dist/$APP_NAME.app"
+          BINARY="$APP/Contents/MacOS/$APP_NAME"
+
+          test -d "$APP"
+          test -x "$BINARY"
+          test -f "$APP/Contents/Info.plist"
+
+          file "$BINARY"
+
+          if [[ "$TARGET_ARCH" == "arm64" ]]; then
+            lipo -verify_arch arm64 "$BINARY"
+          else
+            lipo -verify_arch x86_64 "$BINARY"
+          fi
+
+          plutil -lint "$APP/Contents/Info.plist"
+
+      - name: Ad-hoc sign macOS app
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+
+          APP="dist/$APP_NAME.app"
+
+          codesign --force --deep --sign - "$APP"
+
+          codesign --verify \
+            --deep --strict --verbose=2 "$APP"
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-files
+
+          ditto -c -k \
+            --sequesterRsrc \
+            --keepParent \
+            "dist/$APP_NAME.app" \
+            "release-files/$ASSET_NAME"
+
+          unzip -tq "release-files/$ASSET_NAME"
+
+      # --------------------------------------------------------
+      # COMMON ARTIFACT VERIFICATION
+      # --------------------------------------------------------
+
+      - name: Verify archive and generate SHA-256
+        run: |
+          python - <<'PY'
+          import hashlib
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          asset = (
+              Path("release-files")
+              / os.environ["ASSET_NAME"]
+          )
+
+          if not asset.is_file() or asset.stat().st_size == 0:
+              raise SystemExit(f"Missing archive: {asset}")
+
+          if asset.name.endswith(".zip"):
+              with zipfile.ZipFile(asset) as archive:
+                  if not archive.namelist():
+                      raise SystemExit("Empty ZIP archive")
+
+                  bad_file = archive.testzip()
+
+                  if bad_file:
+                      raise SystemExit(
+                          f"Corrupted ZIP member: {bad_file}"
+                      )
+
+          elif asset.name.endswith(".tar.gz"):
+              with tarfile.open(asset, "r:gz") as archive:
+                  if not archive.getmembers():
+                      raise SystemExit("Empty TAR archive")
+
+          with asset.open("rb") as f:
+              digest = hashlib.file_digest(
+                  f, "sha256"
+              ).hexdigest()
+
+          checksum = asset.with_name(
+              asset.name + ".sha256"
+          )
+
+          checksum.write_text(
+              f"{digest}  {asset.name}\n",
+              encoding="utf-8"
+          )
+
+          print(f"Archive: {asset.name}")
+          print(f"Size: {asset.stat().st_size:,} bytes")
+          print(f"SHA-256: {digest}")
+          PY
+
+      - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
           name: OcrProofreadingTool-${{ matrix.name }}
-          path: OcrProofreadingTool-${{ matrix.name }}.${{ matrix.ext }}
+          path: |
+            release-files/${{ env.ASSET_NAME }}
+            release-files/${{ env.ASSET_NAME }}.sha256
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
-  build-intel:
-    name: Build (macOS-Intel)
-    if: github.event_name != 'pull_request'
-    runs-on: macos-15-intel
-    continue-on-error: true
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install dependencies
+      - name: Build summary
         run: |
-          python -m pip install --upgrade pip
-          pip install pyinstaller PyQt6 PyMuPDF requests pykakasi "chrome-lens-py==3.4.5" "protobuf>=6.33.4,<7"
-          python -c "from chrome_lens_py import LensAPI; print('Chrome Lens dependency import passed')"
-      - name: Build with PyInstaller
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          pyinstaller --noconfirm --onedir --windowed \
-            --name "OcrProofreadingTool" \
-            --additional-hooks-dir "packaging_hooks" \
-            --collect-data "pykakasi" \
-            "ocr_proofreading.py"
-      - name: Package (macOS)
-        run: |
-          ditto -c -k --sequesterRsrc --keepParent dist/OcrProofreadingTool.app OcrProofreadingTool-macOS-Intel.zip
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: OcrProofreadingTool-macOS-Intel
-          path: OcrProofreadingTool-macOS-Intel.zip
-          if-no-files-found: error
+          {
+            echo "## Platform build completed"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Platform | $BUILD_PLATFORM |"
+            echo "| Architecture | $TARGET_ARCH |"
+            echo "| Python | $(python --version) |"
+            echo "| Dependency imports | Passed |"
+            echo "| Qt smoke test | Passed |"
+            echo "| Archive verification | Passed |"
+            echo "| SHA-256 | Generated |"
+            echo "| Asset | $ASSET_NAME |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # 3. CREATE GITHUB DRAFT RELEASE
+  # ============================================================
 
   release:
-    name: Create GitHub Draft Release
-    needs: [build-core, build-intel]
-    if: github.event_name != 'pull_request' && !cancelled() && needs.build-core.result == 'success'
+    name: Create draft release
+
+    needs:
+      - check-release
+      - build-platforms
+
+    if: >-
+      ${{
+        success() &&
+        needs.check-release.outputs.create_release == 'true'
+      }}
+
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    concurrency:
+      group: ocr-release-${{ needs.check-release.outputs.release_tag }}
+      cancel-in-progress: false
+
+    env:
+      RELEASE_TAG: ${{ needs.check-release.outputs.release_tag }}
+      RELEASE_NAME: ${{ needs.check-release.outputs.release_name }}
+      RELEASE_COMMIT: ${{ needs.check-release.outputs.commit }}
+
     steps:
-      - name: Download all artifacts
+      - name: Checkout validated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           pattern: OcrProofreadingTool-*
           path: release-files
           merge-multiple: true
 
-      - name: Create GitHub Draft Release
+      - name: Verify all release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd release-files
+
+          expected=(
+            "OcrProofreadingTool-Windows-x64.zip"
+            "OcrProofreadingTool-Linux-x64.tar.gz"
+            "OcrProofreadingTool-macOS-ARM.zip"
+            "OcrProofreadingTool-macOS-Intel.zip"
+          )
+
+          for asset in "${expected[@]}"; do
+            if [[ ! -s "$asset" || ! -s "$asset.sha256" ]]; then
+              echo "::error::Missing release asset: $asset"
+              exit 1
+            fi
+
+            sha256sum -c "$asset.sha256"
+
+            case "$asset" in
+              *.zip)
+                unzip -tq "$asset"
+                ;;
+              *.tar.gz)
+                tar -tzf "$asset" > /dev/null
+                ;;
+            esac
+          done
+
+          shopt -s nullglob
+          files=(*)
+
+          if [[ ${#files[@]} -ne 8 ]]; then
+            echo "::error::Expected exactly 8 release files."
+            exit 1
+          fi
+
+          ls -lh
+
+      - name: Revalidate release settings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --force
+
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          def run(*args):
+              return subprocess.check_output(
+                  args, text=True
+              ).strip()
+
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["RELEASE_COMMIT"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          tags = run("git", "tag", "-l").splitlines()
+
+          if tag in tags:
+              tagged_commit = run(
+                  "git", "rev-parse",
+                  f"refs/tags/{tag}^{{commit}}"
+              )
+
+              if tagged_commit != commit:
+                  raise SystemExit(
+                      "Release tag points to another commit."
+                  )
+
+          pages = json.loads(run(
+              "gh", "api",
+              "--paginate", "--slurp",
+              f"repos/{repo}/releases"
+          ))
+
+          for page in pages:
+              for release in page:
+                  if release.get("tag_name") != tag:
+                      continue
+
+                  if not release.get("draft"):
+                      raise SystemExit(
+                          "Release is already published."
+                      )
+
+                  if tag not in tags:
+                      if release.get("target_commitish") != commit:
+                          raise SystemExit(
+                              "Existing draft commit mismatch."
+                          )
+
+          print("Release settings revalidated.")
+          PY
+
+      - name: Create GitHub draft release
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ github.token }}
           draft: true
-          target_commitish: ${{ github.sha }}
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Build {0}', github.run_number) }}
-          files: release-files/*
+          prerelease: false
+          target_commitish: ${{ env.RELEASE_COMMIT }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_NAME }}
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          fail_on_unmatched_files: true
+          files: |
+            release-files/*.zip
+            release-files/*.tar.gz
+            release-files/*.sha256
+
+      - name: Release summary
+        shell: bash
+        run: |
+          {
+            echo "## Draft release created"
+            echo ""
+            echo "**Release:** $RELEASE_NAME"
+            echo ""
+            echo "**Tag:** $RELEASE_TAG"
+            echo ""
+            echo "**Commit:** $RELEASE_COMMIT"
+            echo ""
+            echo "| Platform | Status |"
+            echo "|---|---|"
+            echo "| Windows x64 | Verified |"
+            echo "| Linux x64 | Verified |"
+            echo "| macOS ARM64 | Verified |"
+            echo "| macOS Intel | Verified |"
+            echo "| SHA-256 checksums | Verified |"
+            echo ""
+            echo "[View GitHub Releases](https://github.com/$GITHUB_REPOSITORY/releases)"
+          } >> "$GITHUB_STEP_SUMMARY"

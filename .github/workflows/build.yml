@@ -87,6 +87,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           MANUAL_RELEASE: ${{ inputs.create_release }}
           INPUT_VERSION: ${{ inputs.version }}
+          MACOS_ARM_RUNNER: ${{ vars.MACOS_ARM_RUNNER }}
         run: |
           set -euo pipefail
 
@@ -190,6 +191,10 @@ jobs:
                                   "different or unverifiable commit."
                               )
 
+          arm_runner = os.environ.get("MACOS_ARM_RUNNER", "").strip() or "macos-26"
+          if arm_runner not in {"macos-15", "macos-26"}:
+              fail(f"Unsupported MACOS_ARM_RUNNER: {arm_runner}")
+
           matrix = [
               {
                   "name": "Windows-x64",
@@ -205,7 +210,7 @@ jobs:
               },
               {
                   "name": "macOS-ARM",
-                  "os": "macos-15",
+                  "os": arm_runner,
                   "arch": "arm64",
                   "ext": "zip",
               },
@@ -262,7 +267,8 @@ jobs:
     needs: check-release
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Allow additional time for macOS runner and packaging variability.
+    timeout-minutes: ${{ startsWith(matrix.name, 'macOS-') && 120 || 45 }}
 
     strategy:
       fail-fast: false
@@ -281,7 +287,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.check-release.outputs.commit }}
 
@@ -408,7 +414,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          python -m PyInstaller \
+          echo "PyInstaller start: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          time python -m PyInstaller \
             --noconfirm \
             --clean \
             --onedir \
@@ -417,6 +424,8 @@ jobs:
             --additional-hooks-dir "packaging_hooks" \
             --collect-data "pykakasi" \
             "ocr_proofreading.py"
+
+          echo "PyInstaller finish: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - name: List build output
         run: ls -la dist
@@ -532,17 +541,19 @@ jobs:
           plutil -lint "$APP/Contents/Info.plist"
           echo "macOS app bundle verification passed."
 
-      - name: Ad-hoc sign macOS app
+      - name: Verify macOS signature (sign only if necessary)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
 
           APP="dist/$APP_NAME.app"
 
-          codesign --force --deep --sign - "$APP"
-
-          codesign --verify \
-            --deep --strict --verbose=2 "$APP"
+          # PyInstaller already signs its macOS bundles by default.
+          if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
+            echo "::warning::PyInstaller signature verification failed; retrying ad-hoc signing."
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+          fi
 
       - name: Package macOS
         if: runner.os == 'macOS'
@@ -678,7 +689,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ env.RELEASE_COMMIT }}
           fetch-depth: 0

@@ -1,4 +1,3 @@
-
 name: Build and Release
 
 on:
@@ -13,6 +12,18 @@ on:
 
   workflow_dispatch:
     inputs:
+      arm_only:
+        description: "Only build macOS ARM (never creates a draft)"
+        type: boolean
+        default: false
+      arm_host:
+        description: "Build ARM on Intel, or request a native Apple Silicon runner"
+        type: choice
+        options:
+          - intel
+          - native
+        default: intel
+
       create_release:
         description: "Create a draft GitHub release"
         type: boolean
@@ -87,6 +98,8 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           MANUAL_RELEASE: ${{ inputs.create_release }}
           INPUT_VERSION: ${{ inputs.version }}
+          ARM_ONLY: ${{ inputs.arm_only }}
+          ARM_HOST: ${{ inputs.arm_host || 'intel' }}
           MACOS_ARM_RUNNER: ${{ vars.MACOS_ARM_RUNNER }}
         run: |
           set -euo pipefail
@@ -122,6 +135,11 @@ jobs:
 
           tag = ""
           release_name = ""
+
+          arm_only = event == "workflow_dispatch" and os.environ.get("ARM_ONLY") == "true"
+          if arm_only:
+              create_release = False
+          cross = os.environ.get("ARM_HOST", "intel") == "intel"
 
           if create_release:
               if ref_type == "tag":
@@ -192,7 +210,7 @@ jobs:
                               )
 
           arm_runner = os.environ.get("MACOS_ARM_RUNNER", "").strip() or "macos-26"
-          if arm_runner not in {"macos-15", "macos-26"}:
+          if not cross and arm_runner not in {"macos-15", "macos-26"}:
               fail(f"Unsupported MACOS_ARM_RUNNER: {arm_runner}")
 
           matrix = [
@@ -210,7 +228,9 @@ jobs:
               },
               {
                   "name": "macOS-ARM",
-                  "os": arm_runner,
+                  "os": "macos-15-intel" if cross else arm_runner,
+                  "host_arch": "x64" if cross else "arm64",
+                  "cross": cross,
                   "arch": "arm64",
                   "ext": "zip",
               },
@@ -225,6 +245,9 @@ jobs:
                   "arch": "x64",
                   "ext": "zip",
               })
+
+          if arm_only:
+              matrix = [m for m in matrix if m["name"] == "macOS-ARM"]
 
           outputs = {
               "matrix": json.dumps(
@@ -253,7 +276,7 @@ jobs:
               f.write("\n### Build platforms\n\n")
 
               for item in matrix:
-                  f.write(f"- {item['name']}\n")
+                  f.write(f"- {item['name']} on {item['os']}\n")
 
           print(json.dumps(outputs, indent=2))
           PY
@@ -280,6 +303,7 @@ jobs:
 
     env:
       BUILD_PLATFORM: ${{ matrix.name }}
+      HOST_ARCH: ${{ matrix.host_arch || matrix.arch }}
       TARGET_ARCH: ${{ matrix.arch }}
       ASSET_NAME: OcrProofreadingTool-${{ matrix.name }}.${{ matrix.ext }}
       QT_QPA_PLATFORM: offscreen
@@ -295,7 +319,32 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ env.HOST_ARCH }}
+
+      - name: Check universal2 Python for Intel-to-ARM packaging
+        id: universal
+        if: matrix.cross == true
+        run: |
+          if lipo "$(python -c 'import os,sys; print(os.path.realpath(sys.executable))')" -verify_arch arm64 x86_64; then
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Try Python 3.13 if the Intel Python 3.11 installation is thin
+        if: matrix.cross == true && steps.universal.outputs.ready == 'no'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - name: Isolate cross-build dependencies
+        if: matrix.cross == true
+        run: |
+          set -euo pipefail
+          lipo "$(python -c 'import os,sys; print(os.path.realpath(sys.executable))')" -verify_arch arm64 x86_64
+          python -m venv "$RUNNER_TEMP/arm-builder"
+          echo "$RUNNER_TEMP/arm-builder/bin" >> "$GITHUB_PATH"
 
       - name: Verify Python architecture
         run: |
@@ -309,7 +358,7 @@ jobs:
           import struct
 
           machine = platform.machine().lower()
-          expected = os.environ["TARGET_ARCH"]
+          expected = os.environ["HOST_ARCH"]
           bits = struct.calcsize("P") * 8
 
           aliases = {
@@ -369,6 +418,64 @@ jobs:
           python -m pip check
           python -m PyInstaller --version
 
+      - name: Prepare universal dependencies from matching ARM wheels
+        if: matrix.cross == true
+        run: |
+          python - <<'PY'
+          # PyInstaller analyzes packages with Intel Python. Supply ARM slices
+          # for installed Intel-only dependencies BEFORE building the frozen app.
+          import importlib.metadata as md
+          import os, stat, subprocess as sp, sys, sysconfig, tempfile
+          from pathlib import Path
+
+          root = Path(sysconfig.get_path("platlib")).resolve()
+          if not root.is_relative_to(Path(sys.prefix).resolve()) or sys.prefix == sys.base_prefix:
+              raise SystemExit("Expected a private virtual environment")
+
+          def run(*cmd):
+              sp.run(cmd, check=True)
+
+          def slices(path):
+              return sp.check_output(["lipo", "-archs", path], text=True).split()
+
+          # Universal files already contain both slices. Only inspect thin Intel files.
+          with tempfile.TemporaryDirectory() as tmp:
+              for dist in md.distributions(path=[str(root)]):
+                  thin = []
+                  for entry in dist.files or ():
+                      path = Path(dist.locate_file(entry))
+                      if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+                          continue
+                      with path.open("rb") as fp:
+                          if fp.read(4) != bytes.fromhex("cffaedfe"):
+                              continue
+                      if slices(path) == ["x86_64"]:
+                          thin.append(path)
+                  if not thin:
+                      continue
+                  name = dist.metadata["Name"]
+                  pkg = f"{name}=={dist.version}"
+                  target = Path(tmp) / name
+                  print(f"Adding ARM slices for {pkg} ({len(thin)} files)")
+                  run(sys.executable, "-m", "pip", "install", "--no-deps", "--ignore-installed",
+                      "--only-binary=:all:", "--platform", "macosx_15_0_arm64",
+                      "--no-compile", "--target", target, pkg)
+                  for intel in thin:
+                      arm = target / intel.relative_to(root)
+                      if not arm.is_file() or "arm64" not in slices(arm):
+                          raise SystemExit(f"No matching arm64 file in {pkg}: {intel.relative_to(root)}")
+                      if len(slices(arm)) > 1:
+                          single = Path(tmp) / "arm-only"
+                          run("lipo", arm, "-thin", "arm64", "-output", single)
+                          arm = single
+                      merged = intel.with_name(intel.name + ".merged")
+                      run("lipo", "-create", intel, arm, "-output", merged)
+                      merged.chmod(stat.S_IMODE(intel.stat().st_mode))
+                      run("codesign", "--force", "--sign", "-", merged)
+                      run("lipo", merged, "-verify_arch", "x86_64", "arm64")
+                      os.replace(merged, intel)
+          PY
+
       - name: Verify dependency imports
         run: |
           python - <<'PY'
@@ -415,7 +522,11 @@ jobs:
           set -euo pipefail
 
           echo "PyInstaller start: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          time python -m PyInstaller \
+          set --
+          if [[ "$BUILD_PLATFORM" == "macOS-ARM" ]]; then
+            set -- --target-arch arm64
+          fi
+          time python -m PyInstaller "$@" \
             --noconfirm \
             --clean \
             --onedir \
@@ -541,6 +652,30 @@ jobs:
           plutil -lint "$APP/Contents/Info.plist"
           echo "macOS app bundle verification passed."
 
+      - name: Check ARM support in bundled Python, extensions, Qt and libraries
+        if: matrix.arch == 'arm64'
+        run: |
+          python - "dist/$APP_NAME.app" <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+
+          count = 0
+          for path in Path(sys.argv[1]).rglob("*"):
+              if path.is_symlink() or not path.is_file():
+                  continue
+              with path.open("rb") as f:
+                  magic = f.read(4).hex()
+              if magic not in {"cffaedfe","cefaedfe","feedfacf","feedface","cafebabe","cafebabf","bebafeca","bfbafeca"}:
+                  continue
+              if "Mach-O" not in subprocess.check_output(["file", "-b", path], text=True):
+                  continue
+              subprocess.run(["lipo", path, "-verify_arch", "arm64"], check=True)
+              count += 1
+          if not count:
+              sys.exit("No Mach-O binaries found")
+          print(f"Verified arm64 in {count} Mach-O files")
+          PY
+
       - name: Verify macOS signature (sign only if necessary)
         if: runner.os == 'macOS'
         run: |
@@ -638,6 +773,36 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      # Supplemental DMG. Keep the existing eight-file draft contract.
+      - name: Make an additional ARM disk image after uploading the verified ZIP
+        if: matrix.arch == 'arm64'
+        id: disk
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          APP="dist/$APP_NAME.app"
+          DMG="$RUNNER_TEMP/${ASSET_NAME%.zip}.dmg"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          ditto "$APP" "$stage/$APP_NAME.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$stage" -format UDZO -ov "$DMG"
+          hdiutil verify "$DMG"
+          (cd "$(dirname "$DMG")" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+
+      - name: Upload ARM disk image separately
+        if: matrix.arch == 'arm64' && steps.disk.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARM-disk-image
+          path: |
+            ${{ runner.temp }}/OcrProofreadingTool-macOS-ARM.dmg
+            ${{ runner.temp }}/OcrProofreadingTool-macOS-ARM.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
       - name: Build summary
         run: |
           {
@@ -649,7 +814,10 @@ jobs:
             echo "| Architecture | $TARGET_ARCH |"
             echo "| Python | $(python --version) |"
             echo "| Dependency imports | Passed |"
-            echo "| Qt smoke test | Passed |"
+            echo "| Qt smoke test | Passed on $HOST_ARCH host |"
+            if [[ "$HOST_ARCH" != "$TARGET_ARCH" ]]; then
+              echo "| ARM runtime test | Requires Apple Silicon |"
+            fi
             echo "| Archive verification | Passed |"
             echo "| SHA-256 | Generated |"
             echo "| Asset | $ASSET_NAME |"
@@ -836,7 +1004,7 @@ jobs:
             echo "|---|---|"
             echo "| Windows x64 | Verified |"
             echo "| Linux x64 | Verified |"
-            echo "| macOS ARM64 | Verified |"
+            echo "| macOS ARM64 | Package verified |"
             echo "| macOS Intel | Verified |"
             echo "| SHA-256 checksums | Verified |"
             echo ""

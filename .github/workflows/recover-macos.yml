@@ -1,0 +1,590 @@
+name: Recover missing macOS package
+on:
+  workflow_dispatch:
+    inputs:
+      apple_host:
+        description: Apple Silicon host (Python ToyMDict always uses Intel)
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
+permissions:
+  contents: read
+jobs:
+  python_intel:
+    if: github.repository == 'shawkynasr/ToyMDict'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      APP_NAME: ToyMDict
+      ASSET_NAME: ToyMDict-macOS-Intel-x86_64
+      APP_PATH: dist/ToyMDict.app
+      BUILD_TARGET: x86_64-apple-darwin
+      TARGET_ARCH: x86_64
+      PYTHON_VERSION: "3.11"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select source from the original run
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --verify 'ada8795^{commit}')
+          [[ "$sha" == ada8795* ]]
+          git checkout --detach "$sha"
+          echo "Source $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sw_vers
+          uname -m
+
+          if [[ "$(uname -m)" != "$TARGET_ARCH" ]]; then
+            echo "::error::Unexpected runner architecture."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Verify Python architecture
+        shell: bash
+        run: |
+          python --version
+
+          python - <<'PY'
+          import os
+          import platform
+
+          actual = platform.machine()
+          expected = os.environ["TARGET_ARCH"]
+
+          print(f"Python architecture: {actual}")
+
+          if actual != expected:
+              raise SystemExit(
+                  f"Expected {expected}, found {actual}"
+              )
+          PY
+
+      - name: Install LZO C library via Homebrew
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! brew list --versions lzo >/dev/null 2>&1; then
+            brew install lzo
+          fi
+
+          LZO_PREFIX="$(brew --prefix lzo)"
+
+          {
+            echo "CPATH=${LZO_PREFIX}/include"
+            echo "LIBRARY_PATH=${LZO_PREFIX}/lib"
+            echo "CFLAGS=-I${LZO_PREFIX}/include"
+            echo "LDFLAGS=-L${LZO_PREFIX}/lib"
+          } >> "$GITHUB_ENV"
+
+          echo "LZO prefix: $LZO_PREFIX"
+
+      - name: Install Python dependencies and PyInstaller
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+          python -m pip check
+
+          python -m PyInstaller --version
+
+      - name: Validate Python source
+        shell: bash
+        run: |
+          python -m compileall -q \
+            main.py libs core services ui utils
+
+      - name: Build ToyMDict.app with PyInstaller
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python -m PyInstaller \
+            --noconfirm \
+            --clean \
+            --onedir \
+            --windowed \
+            --name "$APP_NAME" \
+            --target-architecture "$TARGET_ARCH" \
+            --add-data "variants.json:." \
+            --add-data "custom.css:." \
+            --add-data "web:web" \
+            --collect-submodules "libs" \
+            --collect-submodules "core" \
+            --collect-submodules "services" \
+            --collect-submodules "ui" \
+            --collect-submodules "utils" \
+            main.py
+
+          MACOS_BIN_DIR="dist/${APP_NAME}.app/Contents/MacOS"
+
+          # Retain existing resource layout for compatibility.
+          cp -f variants.json "$MACOS_BIN_DIR/"
+          cp -f custom.css "$MACOS_BIN_DIR/"
+          cp -R web "$MACOS_BIN_DIR/"
+
+      - name: Verify app bundle and architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP="dist/${APP_NAME}.app"
+          BINARY="$APP/Contents/MacOS/$APP_NAME"
+
+          test -d "$APP"
+          test -x "$BINARY"
+          test -f "$APP/Contents/Info.plist"
+
+          test -f "$APP/Contents/MacOS/variants.json"
+          test -f "$APP/Contents/MacOS/custom.css"
+          test -d "$APP/Contents/MacOS/web"
+
+          file "$BINARY"
+          case "$TARGET_ARCH" in
+            arm64|x86_64) EXPECTED_ARCH="$TARGET_ARCH" ;;
+            *)
+              echo "::error::Unsupported architecture: $TARGET_ARCH"
+              exit 1
+              ;;
+          esac
+
+          ACTUAL_ARCH="$(lipo "$BINARY" -archs)"
+          echo "Expected architecture: $EXPECTED_ARCH"
+          echo "Detected architecture: $ACTUAL_ARCH"
+
+          if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
+            echo "::error::Architecture mismatch"
+            exit 1
+          fi
+
+          echo "Architecture verification passed."
+
+          plutil -lint "$APP/Contents/Info.plist"
+
+      - name: Ad-hoc sign and verify app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP="dist/${APP_NAME}.app"
+
+          codesign --force --deep --sign - "$APP"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Verify and archive application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "packages/$ASSET_NAME.zip"
+          cd packages
+          unzip -tq "$ASSET_NAME.zip"
+          shasum -a 256 "$ASSET_NAME.zip" > "$ASSET_NAME.zip.sha256"
+          shasum -a 256 -c "$ASSET_NAME.zip.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-zip
+          path: |
+            packages/*.zip
+            packages/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+      - name: Create disk image with bounded retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          for attempt in 1 2 3 4; do
+            stage="$tmp/source-$attempt"
+            mkdir "$stage"
+            ditto "$APP_PATH" "$stage/$APP_NAME.app"
+            ln -s /Applications "$stage/Applications"
+            image="$tmp/attempt-$attempt.dmg"
+            if hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$stage" -format UDZO "$image" >"$tmp/log" 2>&1; then
+              hdiutil verify "$image"
+              mv "$image" "packages/$ASSET_NAME.dmg"
+              cd packages
+              shasum -a 256 "$ASSET_NAME.dmg" > "$ASSET_NAME.dmg.sha256"
+              shasum -a 256 -c "$ASSET_NAME.dmg.sha256"
+              exit 0
+            fi
+            cat "$tmp/log" >&2
+            if ! grep -qi 'resource busy' "$tmp/log" || [[ "$attempt" == 4 ]]; then
+              echo "::error::DMG failed. Download the verified ZIP artifact."
+              exit 1
+            fi
+            sleep $((5 * attempt))
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-dmg
+          path: |
+            packages/*.dmg
+            packages/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0
+  rust_intel:
+    if: github.repository == 'shawkynasr/ToyMDict-rust'
+    runs-on: ${{ inputs.apple_host }}
+    timeout-minutes: 90
+    env:
+      APP_NAME: ToyMDict
+      ASSET_NAME: ToyMDict-main-macos-x64
+      APP_PATH: target/x86_64-apple-darwin/release/bundle/macos/ToyMDict.app
+      BUILD_TARGET: x86_64-apple-darwin
+      TARGET_ARCH: x86_64
+      PYTHON_VERSION: "3.11"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select source from the original run
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --verify '99a8222^{commit}')
+          [[ "$sha" == 99a8222* ]]
+          git checkout --detach "$sha"
+          echo "Source $sha" >> "$GITHUB_STEP_SUMMARY"
+      - name: Display runner information
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          echo "Target: $BUILD_TARGET"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-x86_64-apple-darwin
+
+      - name: Display Rust information
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Run native tests and compile Intel tests
+        run: |
+          cargo test --locked
+          cargo test --locked --target "$BUILD_TARGET" --no-run
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version '^2' --locked
+
+      - name: Prepare macOS bundle configuration
+        shell: bash
+        env:
+          RELEASE_TAG: ""
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/icon-env"
+          "$RUNNER_TEMP/icon-env/bin/pip" install Pillow
+          "$RUNNER_TEMP/icon-env/bin/python" - <<'PYICON'
+          from pathlib import Path
+          from PIL import Image
+          import json, os
+
+          root = Path("src-tauri")
+          config = json.loads((root / "tauri.conf.json").read_text())
+          icon = root / "icons/icon.icns"
+          if not icon.exists():
+              source = root / "icons/icon.ico"
+              with Image.open(source) as im:
+                  im.convert("RGBA").save(icon, format="ICNS")
+          override = {"bundle": {"active": True, "targets": ["app"],
+                                 "icon": ["icons/icon.icns"]}}
+          tag = os.environ.get("RELEASE_TAG", "")
+          if tag:
+              override["version"] = tag.removeprefix("v")
+          (root / "ci-macos.conf.json").write_text(json.dumps(override))
+          PYICON
+
+      - name: Cross-build Intel application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tauri build --target "$BUILD_TARGET" \
+            --config src-tauri/ci-macos.conf.json --bundles app -- --locked
+
+      - name: Verify, sign and package macOS application
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/$BUILD_TARGET/release/bundle/macos"
+          APP="$BUNDLE_DIR/ToyMDict.app"
+          test -d "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
+          BINARY="$APP/Contents/MacOS/$EXEC"
+          test -x "$BINARY"
+          file "$BINARY"
+          EXPECTED_ARCH="x86_64"
+          ACTUAL_ARCH="$(lipo "$BINARY" -archs)"
+          echo "Expected: $EXPECTED_ARCH; actual: $ACTUAL_ARCH"
+          [[ "$ACTUAL_ARCH" == "$EXPECTED_ARCH" ]]
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Verify and archive application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "packages/$ASSET_NAME.zip"
+          cd packages
+          unzip -tq "$ASSET_NAME.zip"
+          shasum -a 256 "$ASSET_NAME.zip" > "$ASSET_NAME.zip.sha256"
+          shasum -a 256 -c "$ASSET_NAME.zip.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-zip
+          path: |
+            packages/*.zip
+            packages/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+      - name: Create disk image with bounded retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          for attempt in 1 2 3 4; do
+            stage="$tmp/source-$attempt"
+            mkdir "$stage"
+            ditto "$APP_PATH" "$stage/$APP_NAME.app"
+            ln -s /Applications "$stage/Applications"
+            image="$tmp/attempt-$attempt.dmg"
+            if hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$stage" -format UDZO "$image" >"$tmp/log" 2>&1; then
+              hdiutil verify "$image"
+              mv "$image" "packages/$ASSET_NAME.dmg"
+              cd packages
+              shasum -a 256 "$ASSET_NAME.dmg" > "$ASSET_NAME.dmg.sha256"
+              shasum -a 256 -c "$ASSET_NAME.dmg.sha256"
+              exit 0
+            fi
+            cat "$tmp/log" >&2
+            if ! grep -qi 'resource busy' "$tmp/log" || [[ "$attempt" == 4 ]]; then
+              echo "::error::DMG failed. Download the verified ZIP artifact."
+              exit 1
+            fi
+            sleep $((5 * attempt))
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-dmg
+          path: |
+            packages/*.dmg
+            packages/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0
+  digit_arm:
+    if: github.repository == 'shawkynasr/DigitizationTools'
+    runs-on: ${{ inputs.apple_host }}
+    timeout-minutes: 90
+    env:
+      APP_NAME: OcrProofreadingTool
+      ASSET_NAME: OcrProofreadingTool-macOS-ARM
+      APP_PATH: dist/OcrProofreadingTool.app
+      BUILD_TARGET: x86_64-apple-darwin
+      TARGET_ARCH: arm64
+      PYTHON_VERSION: "3.11"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select source from the original run
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --verify 'bb35d56^{commit}')
+          [[ "$sha" == bb35d56* ]]
+          git checkout --detach "$sha"
+          echo "Source $sha" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          architecture: arm64
+      - name: Package native ARM app and verify binaries
+        shell: bash
+        run: |
+          #!/bin/bash
+          # Run with bash from the trusted DigitizationTools project root.
+          set -euo pipefail
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || {
+            echo "Use a native Terminal on an Apple Silicon Mac (disable Rosetta for Terminal)." >&2
+            exit 1
+          }
+          [[ -f ocr_proofreading.py && -d packaging_hooks ]] || {
+            echo "Run this in the DigitizationTools folder containing ocr_proofreading.py." >&2
+            exit 1
+          }
+          PY="${PYTHON:-python3.11}"
+          if ! command -v "$PY" >/dev/null; then
+            echo "Install native Python 3.11 or set PYTHON to a native Python 3.11-3.13 executable." >&2
+            exit 1
+          fi
+          "$PY" -c 'import platform,sys; sys.exit(0 if platform.machine()=="arm64" and (3,11)<=sys.version_info[:2]<=(3,13) else "Use ARM64 Python 3.11-3.13")'
+          export APP_NAME=OcrProofreadingTool QT_QPA_PLATFORM=offscreen
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          "$PY" -m venv "$work/env"
+          source "$work/env/bin/activate"
+          set -euo pipefail
+
+          python -m pip install --upgrade pip wheel setuptools
+
+          python -m pip install \
+            pyinstaller \
+            PyQt6 \
+            PyMuPDF \
+            requests \
+            pykakasi \
+            "chrome-lens-py==3.4.5" \
+            "protobuf>=6.33.4,<7"
+
+          python -m pip check
+          python -m PyInstaller --version
+          python - <<'PY'
+          from PyQt6 import QtCore, QtWidgets
+          from chrome_lens_py import LensAPI
+          import pymupdf
+          import requests
+          import pykakasi
+          import google.protobuf
+
+          print("PyQt6 import passed")
+          print("Qt version:", QtCore.QT_VERSION_STR)
+          print("PyMuPDF import passed")
+          print("Requests import passed")
+          print("Pykakasi import passed")
+          print("Chrome Lens import passed")
+          print("Protobuf:", google.protobuf.__version__)
+          PY
+          python - <<'PY'
+          from PyQt6.QtWidgets import QApplication, QWidget
+
+          app = QApplication([])
+          widget = QWidget()
+          widget.setWindowTitle("CI smoke test")
+          widget.resize(320, 200)
+          widget.show()
+          app.processEvents()
+          widget.close()
+
+          print("Qt offscreen smoke test passed")
+          PY
+
+          out="$PWD/dist"
+          python -m PyInstaller --clean --onedir --windowed --target-arch arm64 \
+            --distpath "$out" --specpath "$work" --workpath "$work/build" \
+            --name "$APP_NAME" --additional-hooks-dir "$PWD/packaging_hooks" \
+            --collect-data pykakasi "$PWD/ocr_proofreading.py"
+          APP="$out/$APP_NAME.app"
+          [[ "$(lipo "$APP/Contents/MacOS/$APP_NAME" -archs)" == arm64 ]]
+          plutil -lint "$APP/Contents/Info.plist"
+          python - "$APP" <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+
+          count = 0
+          for path in Path(sys.argv[1]).rglob("*"):
+              if path.is_symlink() or not path.is_file():
+                  continue
+              with path.open("rb") as f:
+                  magic = f.read(4).hex()
+              if magic not in {"cffaedfe","cefaedfe","feedfacf","feedface","cafebabe","cafebabf","bebafeca","bfbafeca"}:
+                  continue
+              if "Mach-O" not in subprocess.check_output(["file", "-b", path], text=True):
+                  continue
+              subprocess.run(["lipo", path, "-verify_arch", "arm64"], check=True)
+              count += 1
+          if not count:
+              sys.exit("No Mach-O binaries found")
+          print(f"Verified arm64 in {count} Mach-O files")
+          PY
+          if ! codesign --verify --deep --strict "$APP"; then
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict "$APP"
+          fi
+      - name: Verify and archive application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "packages/$ASSET_NAME.zip"
+          cd packages
+          unzip -tq "$ASSET_NAME.zip"
+          shasum -a 256 "$ASSET_NAME.zip" > "$ASSET_NAME.zip.sha256"
+          shasum -a 256 -c "$ASSET_NAME.zip.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-zip
+          path: |
+            packages/*.zip
+            packages/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+      - name: Create disk image with bounded retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          for attempt in 1 2 3 4; do
+            stage="$tmp/source-$attempt"
+            mkdir "$stage"
+            ditto "$APP_PATH" "$stage/$APP_NAME.app"
+            ln -s /Applications "$stage/Applications"
+            image="$tmp/attempt-$attempt.dmg"
+            if hdiutil create -fs HFS+ -volname "$APP_NAME" -srcfolder "$stage" -format UDZO "$image" >"$tmp/log" 2>&1; then
+              hdiutil verify "$image"
+              mv "$image" "packages/$ASSET_NAME.dmg"
+              cd packages
+              shasum -a 256 "$ASSET_NAME.dmg" > "$ASSET_NAME.dmg.sha256"
+              shasum -a 256 -c "$ASSET_NAME.dmg.sha256"
+              exit 0
+            fi
+            cat "$tmp/log" >&2
+            if ! grep -qi 'resource busy' "$tmp/log" || [[ "$attempt" == 4 ]]; then
+              echo "::error::DMG failed. Download the verified ZIP artifact."
+              exit 1
+            fi
+            sleep $((5 * attempt))
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ASSET_NAME }}-dmg
+          path: |
+            packages/*.dmg
+            packages/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0
